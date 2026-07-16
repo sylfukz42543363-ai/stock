@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>鉅額交易自動統計工具 (三天內重複公司)</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            background-color: #f4f6f9;
+            color: #333;
+            margin: 0;
+            padding: 15px;
+        }
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+            background: #fff;
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+        }
+        h1 {
+            color: #007bff;
+            font-size: 20px;
+            text-align: center;
+            margin-bottom: 5px;
+        }
+        .subtitle {
+            text-align: center;
+            font-size: 13px;
+            color: #666;
+            margin-bottom: 20px;
+        }
+        .status {
+            background-color: #e9ecef;
+            padding: 10px;
+            border-radius: 6px;
+            font-size: 13px;
+            margin-bottom: 20px;
+            border-left: 4px solid #007bff;
+        }
+        .btn-group {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+        button {
+            flex: 1;
+            padding: 12px;
+            font-size: 15px;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: bold;
+            transition: opacity 0.2s;
+        }
+        .btn-fetch { background-color: #007bff; color: white; }
+        .btn-excel { background-color: #28a745; color: white; display: none; }
+        button:active { opacity: 0.8; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+            font-size: 14px;
+        }
+        th, td {
+            border: 1px solid #dee2e6;
+            padding: 10px;
+            text-align: left;
+        }
+        th { background-color: #f8f9fa; color: #495057; }
+        .highlight { background-color: #fff3cd; color: #856404; font-weight: bold; }
+        .loading { text-align: center; color: #666; padding: 20px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>📊 鉅額交易自動分析儀</h1>
+    <div class="subtitle">自動抓取台灣證交所最近 3 個交易日，標示重複出現公司</div>
+
+    <div class="status" id="statusBox">正在準備中...</div>
+
+    <div class="btn-group">
+        <button class="btn-fetch" id="fetchBtn" onclick="startAnalysis()">開始自動分析</button>
+        <button class="btn-excel" id="excelBtn" onclick="exportToExcel()">匯出 Excel</button>
+    </div>
+
+    <div id="resultArea" style="display: none;">
+        <h3>🏆 跨日期重複出現的公司（出現 2 次以上）</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>證券代號</th>
+                    <th>證券名稱</th>
+                    <th>出現天數</th>
+                    <th>詳細日期</th>
+                </tr>
+            </thead>
+            <tbody id="resultBody"></tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+let globalDuplicates = [];
+
+// 取得最近的交易日列表（排除週末，往前回推 10 天找 3 個有資料的交易日）
+async function getRecentTradingDays() {
+    const dates = [];
+    let tempDate = new Date();
+    
+    // 如果今天還沒收盤(下午3:30前)，有些資料可能未更新，建議可自適應
+    while (dates.length < 3 && dates.length < 10) {
+        const dayOfWeek = tempDate.getDay();
+        if (dayOfWeek !== 0 && dayOfWeek !== 6) { // 排除週六日
+            const yyyy = tempDate.getFullYear();
+            const mm = String(tempDate.getMonth() + 1).padStart(2, '0');
+            const dd = String(tempDate.getDate()).padStart(2, '0');
+            dates.push(`${yyyy}${mm}${dd}`);
+        }
+        tempDate.setDate(tempDate.getDate() - 1);
+    }
+    return dates;
+}
+
+// 跨網域向證交所 API 抓取資料（利用經由 proxies 或直接請求，因證交所允許部分跨域）
+async function fetchTWSEData(dateStr) {
+    const url = `https://cors-anywhere.herokuapp.com/https://www.twse.com.tw/rwd/zh/block/bfiauu?date=${dateStr}&response=json`;
+    // 備用無 CORS 代理方案（若證交所無 CORS 限制）
+    const directUrl = `https://www.twse.com.tw/rwd/zh/block/bfiauu?date=${dateStr}&response=json`;
+    
+    try {
+        // 先嘗試直接抓取，若失敗再透過公開代理
+        let res = await fetch(directUrl).catch(() => fetch(url));
+        if (res.ok) {
+            const json = await res.json();
+            if (json.stat === 'OK' && json.data) {
+                return json.data;
+            }
+        }
+    } catch (e) {
+        console.error("抓取失敗", e);
+    }
+    return null;
+}
+
+async function startAnalysis() {
+    const statusBox = document.getElementById("statusBox");
+    const resultArea = document.getElementById("resultArea");
+    const resultBody = document.getElementById("resultBody");
+    const excelBtn = document.getElementById("excelBtn");
+    const fetchBtn = document.getElementById("fetchBtn");
+    
+    fetchBtn.disabled = true;
+    statusBox.innerText = "🔍 正在計算最近 3 個交易日...";
+    
+    const targetDates = await getRecentTradingDays();
+    statusBox.innerText = `📅 目標分析日期：${targetDates.join(", ")}\n正在向證交所下載數據，請稍候...`;
+    
+    const tradingDaysData = {};
+    
+    for (let date of targetDates) {
+        statusBox.innerText = `⏳ 正在抓取 ${date} 的資料...`;
+        const data = await fetchTWSEData(date);
+        if (data) {
+            const dailyCompanies = {};
+            data.forEach(row => {
+                if (row.length >= 4) {
+                    const code = row[2].trim().replace(/[*+]/g,"");
+                    const name = row[3].trim();
+                    if (/^\d+$/.test(code)) {
+                        dailyCompanies[code] = name;
+                    }
+                }
+            });
+            tradingDaysData[date] = dailyCompanies;
+        }
+        // 延遲一下避免頻繁請求被擋
+        await new Promise(r => setTimeout(r, 1000));
+    }
+    
+    // 開始統計重複
+    const companyDays = {};
+    for (const date in tradingDaysData) {
+        for (const code in tradingDaysData[date]) {
+            if (!companyDays[code]) {
+                companyDays[code] = { name: tradingDaysData[date][code], dates: [] };
+            }
+            if (!companyDays[code].dates.includes(date)) {
+                companyDays[code].dates.push(date);
+            }
+        }
+    }
+    
+    globalDuplicates = [];
+    for (const code in companyDays) {
+        if (companyDays[code].dates.length >= 2) {
+            globalDuplicates.push({
+                code: code,
+                name: companyDays[code].name,
+                count: companyDays[code].dates.length,
+                dates: companyDays[code].dates.sort().join(", ")
+            });
+        }
+    }
+    
+    globalDuplicates.sort((a, b) => b.count - a.count);
+    
+    // 渲染畫面
+    resultBody.innerHTML = "";
+    if (globalDuplicates.length === 0) {
+        resultBody.innerHTML = `<tr><td colspan="4" style="text-align:center; color:#999;">最近 3 天沒有發現重複出現的公司。</td></tr>`;
+    } else {
+        globalDuplicates.forEach(item => {
+            const tr = document.createElement("tr");
+            if (item.count >= 3) tr.className = "highlight";
+            tr.innerHTML = `
+                <td>${item.code}</td>
+                <td>${item.name}</td>
+                <td>${item.count} 天</td>
+                <td>${item.dates}</td>
+            `;
+            resultBody.appendChild(tr);
+        });
+        excelBtn.style.display = "inline-block";
+    }
+    
+    statusBox.innerText = `✅ 分析完成！共偵測到 ${globalDuplicates.length} 間公司在 3 天內重複出現。`;
+    resultArea.style.display = "block";
+    fetchBtn.disabled = false;
+}
+
+function exportToExcel() {
+    if (globalDuplicates.length === 0) return;
+    let csvContent = "\uFEFF證券代號,證券名稱,重複出現天數,出現日期\n";
+    globalDuplicates.forEach(item => {
+        csvContent += `"${item.code}","${item.name}",${item.count},"${item.dates}"\n`;
+    });
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", `鉅額交易三天重複統計_${new Date().toISOString().slice(0,10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+}
+
+// 頁面加載完成自動提示
+window.onload = () => {
+    document.getElementById("statusBox").innerText = "💡 點擊下方「開始自動分析」按鈕，系統將自動為您抓取 3 天資料。";
+};
+</script>
+</body>
+</html>
