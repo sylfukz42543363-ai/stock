@@ -40,6 +40,7 @@
             margin-bottom: 20px;
             border-left: 4px solid #007bff;
             white-space: pre-line;
+            line-height: 1.5;
         }
         .btn-group {
             display: flex;
@@ -89,7 +90,7 @@
     </div>
 
     <div id="resultArea" style="display: none;">
-        <h3>🏆 跨日期重複出現的公司（出現 2 天以上）</h3>
+        <h3>🏆 跨日期重複出現的公司（出現 2 次以上）</h3>
         <table>
             <thead>
                 <tr>
@@ -130,30 +131,38 @@ function getRecentTradingDays() {
     return dates;
 }
 
-// 利用 JSONP 技術繞過 CORS 跨網域阻擋（證交所 API 支援這個格式）
-function fetchTWSEDataJSONP(dateStr) {
-    return new Promise((resolve) => {
-        const callbackName = 'jsonp_callback_' + Math.round(100000 * Math.random());
-        window[callbackName] = function(data) {
-            delete window[callbackName];
-            document.body.removeChild(script);
-            if (data && data.stat === 'OK' && data.data) {
-                resolve(data.data);
-            } else {
-                resolve(null);
-            }
-        };
+// 採用雙重穩固代理通道抓取資料，徹底解決網頁 CORS 阻擋
+async function fetchTWSEData(dateStr) {
+    const targetUrl = `https://www.twse.com.tw/rwd/zh/block/bfiauu?date=${dateStr}&response=json`;
+    
+    // 通道一：corsproxy.io (極速、免設定)
+    const proxyA = `https://corsproxy.io/?${encodeURIComponent(targetUrl)}`;
+    // 通道二：allorigins.win (強大備用通道)
+    const proxyB = `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`;
 
-        const script = document.createElement('script');
-        // 使用 jsonp 參數，這樣證交所會把資料包裝在 callback 中回傳，安全繞過跨網域阻擋
-        script.src = `https://www.twse.com.tw/rwd/zh/block/bfiauu?date=${dateStr}&response=jsonp&callback=${callbackName}`;
-        script.onerror = () => {
-            delete window[callbackName];
-            document.body.removeChild(script);
-            resolve(null);
-        };
-        document.body.appendChild(script);
-    });
+    // 先嘗試通道一
+    try {
+        let res = await fetch(proxyA);
+        if (res.ok) {
+            const json = await res.json();
+            if (json.stat === 'OK' && json.data) return json.data;
+        }
+    } catch (e) {
+        console.warn(`通道一抓取 ${dateStr} 失敗，自動切換至備用通道二...`, e);
+    }
+
+    // 備用通道二
+    try {
+        let res = await fetch(proxyB);
+        if (res.ok) {
+            const json = await res.json();
+            if (json.stat === 'OK' && json.data) return json.data;
+        }
+    } catch (e) {
+        console.error(`通道二抓取 ${dateStr} 亦失敗`, e);
+    }
+
+    return null;
 }
 
 async function startAnalysis() {
@@ -174,7 +183,7 @@ async function startAnalysis() {
     
     for (let date of targetDates) {
         statusBox.innerText = `⏳ 正在抓取 ${date} 的資料...`;
-        const data = await fetchTWSEDataJSONP(date);
+        const data = await fetchTWSEData(date);
         if (data) {
             const dailyCompanies = {};
             data.forEach(row => {
@@ -187,11 +196,9 @@ async function startAnalysis() {
                 }
             });
             tradingDaysData[date] = dailyCompanies;
-        } else {
-            console.log(`${date} 無資料或抓取失敗`);
         }
-        // 稍微等待 0.5 秒防止連線過快
-        await new Promise(r => setTimeout(r, 500));
+        // 稍微延遲 0.3 秒
+        await new Promise(r => setTimeout(r, 300));
     }
     
     // 開始統計重複
