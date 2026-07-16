@@ -39,6 +39,7 @@
             font-size: 13px;
             margin-bottom: 20px;
             border-left: 4px solid #007bff;
+            white-space: pre-line;
         }
         .btn-group {
             display: flex;
@@ -57,6 +58,7 @@
         }
         .btn-fetch { background-color: #007bff; color: white; }
         .btn-excel { background-color: #28a745; color: white; display: none; }
+        button:disabled { background-color: #ccc; cursor: not-allowed; }
         button:active { opacity: 0.8; }
         table {
             width: 100%;
@@ -71,7 +73,6 @@
         }
         th { background-color: #f8f9fa; color: #495057; }
         .highlight { background-color: #fff3cd; color: #856404; font-weight: bold; }
-        .loading { text-align: center; color: #666; padding: 20px; }
     </style>
 </head>
 <body>
@@ -80,7 +81,7 @@
     <h1>📊 鉅額交易自動分析儀</h1>
     <div class="subtitle">自動抓取台灣證交所最近 3 個交易日，標示重複出現公司</div>
 
-    <div class="status" id="statusBox">正在準備中...</div>
+    <div class="status" id="statusBox">💡 點擊下方「開始自動分析」按鈕，系統將自動為您抓取 3 天資料。</div>
 
     <div class="btn-group">
         <button class="btn-fetch" id="fetchBtn" onclick="startAnalysis()">開始自動分析</button>
@@ -88,7 +89,7 @@
     </div>
 
     <div id="resultArea" style="display: none;">
-        <h3>🏆 跨日期重複出現的公司（出現 2 次以上）</h3>
+        <h3>🏆 跨日期重複出現的公司（出現 2 天以上）</h3>
         <table>
             <thead>
                 <tr>
@@ -106,13 +107,17 @@
 <script>
 let globalDuplicates = [];
 
-// 取得最近的交易日列表（排除週末，往前回推 10 天找 3 個有資料的交易日）
-async function getRecentTradingDays() {
+// 取得最近的 3 個交易日（排除週六、週日）
+function getRecentTradingDays() {
     const dates = [];
     let tempDate = new Date();
     
-    // 如果今天還沒收盤(下午3:30前)，有些資料可能未更新，建議可自適應
-    while (dates.length < 3 && dates.length < 10) {
+    // 如果目前時間是下午 3:30 之前，今天的資料可能還沒出爐，我們先往回找一天
+    if (tempDate.getHours() < 15 || (tempDate.getHours() === 15 && tempDate.getMinutes() < 30)) {
+        tempDate.setDate(tempDate.getDate() - 1);
+    }
+
+    while (dates.length < 3) {
         const dayOfWeek = tempDate.getDay();
         if (dayOfWeek !== 0 && dayOfWeek !== 6) { // 排除週六日
             const yyyy = tempDate.getFullYear();
@@ -125,25 +130,30 @@ async function getRecentTradingDays() {
     return dates;
 }
 
-// 跨網域向證交所 API 抓取資料（利用經由 proxies 或直接請求，因證交所允許部分跨域）
-async function fetchTWSEData(dateStr) {
-    const url = `https://cors-anywhere.herokuapp.com/https://www.twse.com.tw/rwd/zh/block/bfiauu?date=${dateStr}&response=json`;
-    // 備用無 CORS 代理方案（若證交所無 CORS 限制）
-    const directUrl = `https://www.twse.com.tw/rwd/zh/block/bfiauu?date=${dateStr}&response=json`;
-    
-    try {
-        // 先嘗試直接抓取，若失敗再透過公開代理
-        let res = await fetch(directUrl).catch(() => fetch(url));
-        if (res.ok) {
-            const json = await res.json();
-            if (json.stat === 'OK' && json.data) {
-                return json.data;
+// 利用 JSONP 技術繞過 CORS 跨網域阻擋（證交所 API 支援這個格式）
+function fetchTWSEDataJSONP(dateStr) {
+    return new Promise((resolve) => {
+        const callbackName = 'jsonp_callback_' + Math.round(100000 * Math.random());
+        window[callbackName] = function(data) {
+            delete window[callbackName];
+            document.body.removeChild(script);
+            if (data && data.stat === 'OK' && data.data) {
+                resolve(data.data);
+            } else {
+                resolve(null);
             }
-        }
-    } catch (e) {
-        console.error("抓取失敗", e);
-    }
-    return null;
+        };
+
+        const script = document.createElement('script');
+        // 使用 jsonp 參數，這樣證交所會把資料包裝在 callback 中回傳，安全繞過跨網域阻擋
+        script.src = `https://www.twse.com.tw/rwd/zh/block/bfiauu?date=${dateStr}&response=jsonp&callback=${callbackName}`;
+        script.onerror = () => {
+            delete window[callbackName];
+            document.body.removeChild(script);
+            resolve(null);
+        };
+        document.body.appendChild(script);
+    });
 }
 
 async function startAnalysis() {
@@ -154,16 +164,17 @@ async function startAnalysis() {
     const fetchBtn = document.getElementById("fetchBtn");
     
     fetchBtn.disabled = true;
-    statusBox.innerText = "🔍 正在計算最近 3 個交易日...";
+    excelBtn.style.display = "none";
+    resultArea.style.display = "none";
     
-    const targetDates = await getRecentTradingDays();
-    statusBox.innerText = `📅 目標分析日期：${targetDates.join(", ")}\n正在向證交所下載數據，請稍候...`;
+    const targetDates = getRecentTradingDays();
+    statusBox.innerText = `📅 預計分析日期：\n${targetDates.join(", ")}\n\n正在連線至證交所下載數據，請稍候...`;
     
     const tradingDaysData = {};
     
     for (let date of targetDates) {
         statusBox.innerText = `⏳ 正在抓取 ${date} 的資料...`;
-        const data = await fetchTWSEData(date);
+        const data = await fetchTWSEDataJSONP(date);
         if (data) {
             const dailyCompanies = {};
             data.forEach(row => {
@@ -176,14 +187,18 @@ async function startAnalysis() {
                 }
             });
             tradingDaysData[date] = dailyCompanies;
+        } else {
+            console.log(`${date} 無資料或抓取失敗`);
         }
-        // 延遲一下避免頻繁請求被擋
-        await new Promise(r => setTimeout(r, 1000));
+        // 稍微等待 0.5 秒防止連線過快
+        await new Promise(r => setTimeout(r, 500));
     }
     
     // 開始統計重複
     const companyDays = {};
-    for (const date in tradingDaysData) {
+    const successfullyFetchedDates = Object.keys(tradingDaysData).sort();
+    
+    for (const date of successfullyFetchedDates) {
         for (const code in tradingDaysData[date]) {
             if (!companyDays[code]) {
                 companyDays[code] = { name: tradingDaysData[date][code], dates: [] };
@@ -211,7 +226,7 @@ async function startAnalysis() {
     // 渲染畫面
     resultBody.innerHTML = "";
     if (globalDuplicates.length === 0) {
-        resultBody.innerHTML = `<tr><td colspan="4" style="text-align:center; color:#999;">最近 3 天沒有發現重複出現的公司。</td></tr>`;
+        resultBody.innerHTML = `<tr><td colspan="4" style="text-align:center; color:#999;">最近有抓到資料的日期中，沒有發現重複出現的公司。</td></tr>`;
     } else {
         globalDuplicates.forEach(item => {
             const tr = document.createElement("tr");
@@ -227,7 +242,7 @@ async function startAnalysis() {
         excelBtn.style.display = "inline-block";
     }
     
-    statusBox.innerText = `✅ 分析完成！共偵測到 ${globalDuplicates.length} 間公司在 3 天內重複出現。`;
+    statusBox.innerText = `✅ 分析完成！\n成功取得資料的日期有：${successfullyFetchedDates.join(", ")}\n共偵測到 ${globalDuplicates.length} 間公司在這些日期內重複出現。`;
     resultArea.style.display = "block";
     fetchBtn.disabled = false;
 }
@@ -247,11 +262,6 @@ function exportToExcel() {
     link.click();
     document.body.removeChild(link);
 }
-
-// 頁面加載完成自動提示
-window.onload = () => {
-    document.getElementById("statusBox").innerText = "💡 點擊下方「開始自動分析」按鈕，系統將自動為您抓取 3 天資料。";
-};
 </script>
 </body>
 </html>
